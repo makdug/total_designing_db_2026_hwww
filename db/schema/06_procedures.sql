@@ -486,3 +486,128 @@ BEGIN
     END LOOP;
 END;
 $$;
+
+-- ----------------------------------------------------------------------------
+-- add_product(...) — добавление блюда (FOOD-104).
+-- Принимает все атрибуты product, кроме product_id (генерируется внутри).
+-- При отсутствии ресторана/категории или нарушении CHECK — понятная ошибка.
+-- ----------------------------------------------------------------------------
+CREATE PROCEDURE add_product(
+    p_restaurant_id       uuid,
+    p_product_category_id uuid,
+    p_name                varchar(100),
+    p_price               numeric(10,2),
+    p_rating              numeric(3,2) DEFAULT NULL,
+    p_status              product_status DEFAULT 'доступно',
+    p_description         text DEFAULT NULL,
+    p_photo_url           text DEFAULT NULL
+)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF p_name IS NULL OR p_name = '' THEN
+        RAISE EXCEPTION 'Название блюда обязательно (BR-5.2)';
+    END IF;
+
+    IF p_description IS NULL THEN
+        RAISE EXCEPTION 'Описание блюда обязательно (BR-5.2)';
+    END IF;
+
+    IF NOT EXISTS (SELECT 1 FROM restaurant r
+                    WHERE r.restaurant_id = p_restaurant_id) THEN
+        RAISE EXCEPTION 'Ресторан % не существует (BR-5.1)', p_restaurant_id;
+    END IF;
+
+    IF NOT EXISTS (SELECT 1 FROM product_category pc
+                    WHERE pc.product_category_id = p_product_category_id) THEN
+        RAISE EXCEPTION 'Категория % не существует (BR-5.1)', p_product_category_id;
+    END IF;
+
+    IF p_price IS NULL OR p_price < 0 THEN
+        RAISE EXCEPTION 'Цена не может быть отрицательной (BR-5.3): %', p_price;
+    END IF;
+
+    IF p_rating IS NOT NULL AND (p_rating < 0 OR p_rating > 5) THEN
+        RAISE EXCEPTION 'Рейтинг блюда должен быть от 0 до 5 (BR-5.4): %', p_rating;
+    END IF;
+
+    IF p_status IS NULL THEN
+        RAISE EXCEPTION 'Статус блюда обязателен (BR-5.5)';
+    END IF;
+
+    INSERT INTO product (product_name, product_category_id, price, restaurant_id,
+                         photo_url, rating, status, description)
+    VALUES (p_name, p_product_category_id, p_price, p_restaurant_id,
+            p_photo_url, p_rating, p_status, p_description);
+END;
+$$;
+
+-- ----------------------------------------------------------------------------
+-- courier_salary() — расчёт зарплаты курьеров за текущий месяц (FOOD-107).
+-- Для каждого курьера:
+--   1) считается количество доставленных заказов за текущий месяц (BR-10.5);
+--   2) зарплата = коэффициент, действующий в текущем месяце, × сумма комиссий
+--      по доставленным заказам этого месяца (BR-10.2);
+--   3) в courier_pay создаётся (или обновляется при повторном вызове) запись
+--      за текущий месяц — ровно одна на курьера (BR-10.3);
+--   4) работающим назначается новый коэффициент на следующий месяц
+--      (BR-10.2); уволенным коэффициент не назначается (BR-10.6).
+-- ----------------------------------------------------------------------------
+CREATE PROCEDURE courier_salary()
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_year      int := extract(year  FROM current_date)::int;
+    v_month     int := extract(month FROM current_date)::int;
+    v_rec       record;
+    v_cnt       int;
+    v_comm      numeric(12,2);
+    v_applied   numeric(2,1);
+    v_new_coeff numeric(2,1);
+BEGIN
+    FOR v_rec IN
+        SELECT c.courier_id, c.status, c.coefficient
+          FROM courier c
+    LOOP
+        SELECT count(*)::int, coalesce(sum(o.commission), 0)
+          INTO v_cnt, v_comm
+          FROM "order" o
+         WHERE o.courier_id = v_rec.courier_id
+           AND o.status = 'доставлен'
+           AND extract(year  FROM o.order_timestamp) = v_year
+           AND extract(month FROM o.order_timestamp) = v_month;
+
+        -- коэффициент, действующий в текущем месяце: если выплата за этот
+        -- месяц уже рассчитывалась, берём применённый в ней коэффициент
+        -- (это делает повторный вызов идемпотентным)
+        SELECT cp.coefficient_used INTO v_applied
+          FROM courier_pay cp
+         WHERE cp.year  = v_year
+           AND cp.month = v_month
+           AND cp.courier_id = v_rec.courier_id;
+
+        IF v_applied IS NULL THEN
+            v_applied := v_rec.coefficient;
+        END IF;
+
+        v_new_coeff := CASE WHEN v_cnt <= 150 THEN 0.1
+                            WHEN v_cnt <= 250 THEN 0.2
+                            WHEN v_cnt <= 500 THEN 0.3
+                            ELSE 0.5 END;
+
+        INSERT INTO courier_pay (year, month, courier_id, amount, coefficient_used)
+        VALUES (v_year, v_month, v_rec.courier_id,
+                round(v_comm * v_applied, 2),
+                v_applied)
+        ON CONFLICT (year, month, courier_id)
+        DO UPDATE SET amount           = EXCLUDED.amount,
+                      coefficient_used = EXCLUDED.coefficient_used;
+
+        IF v_rec.status <> 'уволен' THEN
+            UPDATE courier
+               SET coefficient = v_new_coeff       -- действует со следующего месяца
+             WHERE courier_id = v_rec.courier_id;
+        END IF;
+    END LOOP;
+END;
+$$;
