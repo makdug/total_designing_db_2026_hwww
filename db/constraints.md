@@ -185,3 +185,7 @@ CONSTRAINT order_client_address_fk FOREIGN KEY (client_id, address_id)
 |---|---|---|---|---|
 | `review_rating_change` | review | INSERT / UPDATE / DELETE | Пересчёт рейтинга блюда/ресторана; при отсутствии отзывов — NULL | BR-9.6, BR-9.7 |
 | `order_structure_same_restaurant` | order_structure | INSERT / UPDATE | Блюдо позиции — только из ресторана заказа | BR-7.3 |
+
+## Поведение insert_test_data при повторных вызовах
+
+Повторные вызовы `insert_test_data(value)` **добавляют** новые строки и не выполняют очистку (уникальность логинов, телефонов и внешних идентификаторов платежей обеспечивается повторной генерацией значения при коллизии). Для очистки данных предназначена отдельная процедура `erase_test_data()` (FOOD-103).
